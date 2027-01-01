@@ -5,102 +5,104 @@ import Quickshell.Io
 // config's `gitSync: true` — the plugin never runs `git init`, `git remote
 // add`, or handles auth/SSH-agent/credential prompts; the repo and its
 // remote must already be set up by hand (see README's "Git sync" section).
+//
+// Each cycle is fetch -> integrate -> push (see scripts/git-sync.sh). The
+// store holds edits during integrate, the only step that changes its files,
+// and re-reads them afterwards.
 QtObject {
   id: root
 
-  property string dataDir: ""
+  property var store: null
   property bool enabled: false
   property int intervalMinutes: 15
 
-  function start() {
-    if (!root.enabled || !root.dataDir) return
-    Qt.callLater(function() { root._runSync() })
-  }
+  readonly property string dataDir: store ? store.dataDir : ""
+  readonly property bool active: enabled && !!store && store.loaded
+  readonly property string scriptPath:
+    decodeURIComponent(String(Qt.resolvedUrl("scripts/git-sync.sh")).replace(/^file:\/\//, ""))
 
-  function _runSync() {
-    if (!root.enabled || !root.dataDir) return
-    if (syncProc.running) return // previous cycle still in flight; skip this tick
-    syncProc.running = true
-  }
-
-  onEnabledChanged: root.start()
-  onDataDirChanged: root.start()
-
-  property Timer timer: Timer {
-    id: timer
-    // Minimum 1 minute so a stray 0/negative config value can't spin the
-    // sync loop continuously.
-    interval: Math.max(1, root.intervalMinutes) * 60 * 1000
-    running: root.enabled && !!root.dataDir
-    repeat: true
-    triggeredOnStart: false
-    onTriggered: root._runSync()
-  }
-
-  // Warned-once guards for the two "not really an error" exit codes below,
-  // so a repo with no remote (or a misconfigured non-repo dataDir) doesn't
-  // spam a warning every single cycle.
+  property bool _canPush: false
+  // Don't warn every cycle about a setup that simply has no repo or remote.
   property bool _warnedNotRepo: false
   property bool _warnedNoRemote: false
 
-  readonly property int _exitNotRepo: 3
-  readonly property int _exitNoRemote: 2
+  // Also runs once at startup, as soon as the store has read its files.
+  readonly property bool _startNow: active && store.ready
+  property bool _started: false
+  on_StartNowChanged: {
+    if (!root._startNow || root._started) return
+    root._started = true
+    Qt.callLater(root.sync)
+  }
 
-  property Process syncProc: Process {
-    id: syncProc
-    command: ["bash", "-c", root._script()]
-    running: false
+  signal finished()
+
+  function sync() {
+    if (!root.active) return
+    if (fetchProc.running || integrateProc.running || pushProc.running) return
+    fetchProc.running = true
+  }
+
+  function _warnFailed(step, exitCode) {
+    console.warn("sebastiangrant.dashboard: git sync failed to " + step + " (exit code " + exitCode
+      + ") for dataDir=" + root.dataDir + " — will retry next cycle")
+  }
+
+  property Timer timer: Timer {
+    // Minimum 1 minute so a stray 0/negative config value can't spin the
+    // sync loop continuously.
+    interval: Math.max(1, root.intervalMinutes) * 60 * 1000
+    running: root.active
+    repeat: true
+    onTriggered: root.sync()
+  }
+
+  property Process fetchProc: Process {
+    id: fetchProc
+    command: ["bash", root.scriptPath, "fetch", root.dataDir]
     onExited: (exitCode, exitStatus) => {
-      if (exitCode === 0) {
-        // success — nothing to warn about
-      } else if (exitCode === root._exitNotRepo) {
+      if (exitCode === 3) {
         if (!root._warnedNotRepo) {
           root._warnedNotRepo = true
           console.warn("sebastiangrant.dashboard: gitSync is enabled but dataDir="
             + root.dataDir + " is not a git repo — disable gitSync or `git init` it yourself")
         }
-      } else if (exitCode === root._exitNoRemote) {
+        root.finished()
+        return
+      }
+      if (exitCode === 2) {
         if (!root._warnedNoRemote) {
           root._warnedNoRemote = true
           console.warn("sebastiangrant.dashboard: dataDir=" + root.dataDir
             + " has no 'origin' remote — committing locally only, never pushing")
         }
-      } else {
-        console.warn("sebastiangrant.dashboard: git sync failed (exit code " + exitCode
-          + ") for dataDir=" + root.dataDir + " — will retry next cycle")
+      } else if (exitCode !== 0) {
+        root._warnFailed("fetch", exitCode)
       }
+      // Without a remote, or offline, local changes are still committed.
+      root._canPush = exitCode === 0
+      if (root.store.holdEdits()) integrateProc.running = true
+      else root.finished()
     }
   }
 
-  // Single bash script per tick, in this order:
-  //   1. Exit _exitNotRepo if dataDir isn't a git repo.
-  //   2. Stage and commit any local changes first, so the working tree is
-  //      clean before the rebase below (a dirty tree would abort it).
-  //   3. Exit _exitNoRemote if there's no `origin` remote configured — a
-  //      repo with no remote is committed to locally only.
-  //   4. Pull --rebase (with autostash as a belt-and-braces guard even
-  //      though the tree is already clean) to bring in changes from other
-  //      machines, then push. A rebase conflict aborts the rebase and
-  //      exits non-zero, leaving the repo in a clean (non-mid-rebase)
-  //      state so the next cycle can try again cleanly.
-  function _script() {
-    var dir = root.dataDir
-    return "cd " + root._shellQuote(dir) + " || exit 1\n"
-      + "git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit " + root._exitNotRepo + "\n"
-      + "git add -A || exit 1\n"
-      + "git diff --cached --quiet || git commit -m \"Auto-sync: $(date -Iseconds)\" || exit 1\n"
-      + "git remote get-url origin >/dev/null 2>&1 || exit " + root._exitNoRemote + "\n"
-      + "branch=$(git rev-parse --abbrev-ref HEAD)\n"
-      + "if ! git pull --rebase --autostash origin \"$branch\"; then\n"
-      + "  git rebase --abort >/dev/null 2>&1\n"
-      + "  exit 1\n"
-      + "fi\n"
-      + "git push origin \"$branch\"\n"
+  property Process integrateProc: Process {
+    id: integrateProc
+    command: ["bash", root.scriptPath, "integrate", root.dataDir]
+    onExited: (exitCode, exitStatus) => {
+      root.store.reloadAndRelease()
+      if (exitCode !== 0) root._warnFailed("merge changes", exitCode)
+      if (exitCode === 0 && root._canPush) pushProc.running = true
+      else root.finished()
+    }
   }
 
-  // Minimal single-quote shell escaping: close the quote, emit an escaped
-  // single quote, reopen — the standard POSIX-shell idiom.
-  function _shellQuote(s) {
-    return "'" + String(s).split("'").join("'\\''") + "'"
+  property Process pushProc: Process {
+    id: pushProc
+    command: ["bash", root.scriptPath, "push", root.dataDir]
+    onExited: (exitCode, exitStatus) => {
+      if (exitCode !== 0) root._warnFailed("push", exitCode)
+      root.finished()
+    }
   }
 }

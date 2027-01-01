@@ -106,8 +106,7 @@ Item {
       return nextMidnight.getTime() - now.getTime()
     }
     onTriggered: {
-      todoStore.rollover()
-      todoStore.ensureArchiveLoadedForToday()
+      todoStore.dayChanged()
       for (var i = 0; i < calendarPanes.length; i++) calendarPanes[i].refreshToday()
       interval = 24 * 60 * 60 * 1000
       restart()
