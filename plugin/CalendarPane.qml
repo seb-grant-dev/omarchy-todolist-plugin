@@ -155,7 +155,7 @@ Item {
               anchors.horizontalCenter: parent.horizontalCenter
               text: String(modelData.getDate())
               color: inMonth ? Color.foreground : Color.muted
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Style.font.subtitle
             }
 
             Text {
