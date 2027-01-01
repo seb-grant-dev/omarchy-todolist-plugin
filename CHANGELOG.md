@@ -11,8 +11,7 @@ Notable changes to this plugin. Versions follow [Semantic Versioning](https://se
 - Group the list by due date or by project. Your choice is remembered on each
   machine.
 - Edit a task by clicking its text: change the wording, project or due date.
-- The calendar shows how many open tasks are due each day, and selecting a day
-  lists them.
+- The calendar shows how many open tasks are due each day.
 - `dateFormat` setting, for when you want a different format from the system's.
 - Recently completed tasks, with one-click undo.
 - Optional git sync of the data folder (`gitSync`, `gitSyncIntervalMinutes`).

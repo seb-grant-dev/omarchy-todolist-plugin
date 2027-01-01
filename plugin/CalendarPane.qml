@@ -32,7 +32,6 @@ Item {
   property string todayISO: DateUtil.toISODate(new Date())
 
   readonly property var selectedEvents: eventsByDate[selectedDate] || []
-  readonly property var selectedTasks: tasksByDate[selectedDate] || []
 
   implicitHeight: column.implicitHeight
 
@@ -189,7 +188,7 @@ Item {
     Column {
       width: parent.width
       spacing: Style.space(2)
-      visible: root.selectedEvents.length + root.selectedTasks.length > 0
+      visible: root.selectedEvents.length > 0
 
       Text {
         text: DateUtil.formatDate(root.selectedDate, root.dateFormat)
@@ -202,18 +201,6 @@ Item {
         delegate: Text {
           width: column.width
           text: "• " + modelData
-          color: Color.foreground
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
-        }
-      }
-
-      Repeater {
-        model: root.selectedTasks
-        delegate: Text {
-          width: column.width
-          text: "○ " + modelData.text
-          textFormat: Text.PlainText
           color: Color.foreground
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.Wrap
