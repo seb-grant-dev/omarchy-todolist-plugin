@@ -4,6 +4,7 @@
   "width": 340,
   "dataDir": "~/.local/share/sebastiangrant.dashboard",
   "icsFiles": [],
+  "dateFormat": "",
   "gitSync": false,
   "gitSyncIntervalMinutes": 15
 }

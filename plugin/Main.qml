@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import "Util.js" as DateUtil
 
 Item {
   id: root
@@ -20,6 +21,7 @@ Item {
     width: 340,
     dataDir: "~/.local/share/sebastiangrant.dashboard",
     icsFiles: [],
+    dateFormat: "",
     gitSync: false,
     gitSyncIntervalMinutes: 15
   })
@@ -40,12 +42,17 @@ Item {
         + "', expected \"docked\", \"floating\" or \"hidden\" — only \"docked\" is checked explicitly,"
         + " so this will behave as floating")
     }
+    if (parsed && parsed.dateFormat && !DateUtil.normalizeDateFormat(parsed.dateFormat)) {
+      console.warn("sebastiangrant.dashboard: config.json has unusable dateFormat '" + parsed.dateFormat
+        + "', expected something like \"dd/MM/yyyy\" — using the system format")
+    }
     var merged = {
       monitor: (parsed && parsed.monitor) || "",
       mode: (parsed && parsed.mode) || "floating",
       width: (parsed && parsed.width) || 340,
       dataDir: (parsed && parsed.dataDir) || "~/.local/share/sebastiangrant.dashboard",
       icsFiles: (parsed && Array.isArray(parsed.icsFiles)) ? parsed.icsFiles : [],
+      dateFormat: (parsed && parsed.dateFormat) || "",
       gitSync: !!(parsed && parsed.gitSync),
       gitSyncIntervalMinutes: (parsed && parsed.gitSyncIntervalMinutes) || 15
     }
@@ -54,6 +61,12 @@ Item {
     root.configLoaded = true
     todoStore.dataDir = root.expandHome(merged.dataDir)
   }
+
+  // Used for both typing and showing dates: config.json's dateFormat, else the
+  // system's short date format, else ISO if that one spells out month names.
+  readonly property string dateFormat: DateUtil.normalizeDateFormat(root.config.dateFormat)
+    || DateUtil.normalizeDateFormat(Qt.locale().dateFormat(Locale.ShortFormat))
+    || "yyyy-MM-dd"
 
   FileView {
     id: configFile
@@ -80,9 +93,13 @@ Item {
     id: todoStore
   }
 
+  ViewState {
+    id: savedView
+  }
+
   GitSync {
     id: gitSync
-    dataDir: todoStore.dataDir
+    store: todoStore
     enabled: root.config.gitSync
     intervalMinutes: root.config.gitSyncIntervalMinutes
   }
@@ -106,8 +123,7 @@ Item {
       return nextMidnight.getTime() - now.getTime()
     }
     onTriggered: {
-      todoStore.rollover()
-      todoStore.ensureArchiveLoadedForToday()
+      todoStore.dayChanged()
       for (var i = 0; i < calendarPanes.length; i++) calendarPanes[i].refreshToday()
       interval = 24 * 60 * 60 * 1000
       restart()
@@ -163,6 +179,8 @@ Item {
           CalendarPane {
             id: calendarPane
             width: parent.width
+            dateFormat: root.dateFormat
+            tasksByDate: DateUtil.tasksByDate(todoStore.openTasks)
             icsFiles: {
               var list = []
               for (var i = 0; i < root.config.icsFiles.length; i++) {
@@ -177,6 +195,8 @@ Item {
           TodoPane {
             width: parent.width
             store: todoStore
+            viewState: savedView
+            dateFormat: root.dateFormat
           }
         }
       }

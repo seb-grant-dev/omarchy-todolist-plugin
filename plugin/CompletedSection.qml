@@ -18,7 +18,7 @@ Column {
 
   Text {
     text: "Recently Completed (" + root.tasks.length + ")"
-    color: Color.muted
+    color: Qt.alpha(Color.foreground, 0.6)
     font.pixelSize: Style.font.caption
   }
 

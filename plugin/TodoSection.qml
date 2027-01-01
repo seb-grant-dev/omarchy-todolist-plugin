@@ -6,54 +6,27 @@ Column {
 
   property string title: ""
   property var tasks: []
-  property var store: null
+  property var pane: null
+  property bool showProject: false
 
   width: parent ? parent.width : 0
   spacing: Style.space(4)
   visible: tasks.length > 0
 
   Text {
+    width: parent.width
     text: root.title + " (" + root.tasks.length + ")"
-    color: Color.muted
+    textFormat: Text.PlainText
+    elide: Text.ElideRight
+    color: Qt.alpha(Color.foreground, 0.6)
     font.pixelSize: Style.font.caption
   }
 
   Repeater {
     model: root.tasks
-    delegate: Row {
-      width: root.width
-      spacing: Style.space(8)
-
-      Rectangle {
-        width: Style.space(16)
-        height: Style.space(16)
-        radius: Style.space(8)
-        color: "transparent"
-        border.color: Color.foreground
-        border.width: 1
-
-        MouseArea {
-          anchors.fill: parent
-          onClicked: store.completeTask(modelData.id)
-        }
-      }
-
-      Text {
-        width: root.width - Style.space(48)
-        text: modelData.text + (modelData.dueDate ? "  ·  " + modelData.dueDate : "")
-        color: Color.foreground
-        font.pixelSize: Style.font.body
-        wrapMode: Text.Wrap
-      }
-
-      Text {
-        text: "×"
-        color: Color.muted
-        MouseArea {
-          anchors.fill: parent
-          onClicked: store.removeTask(modelData.id)
-        }
-      }
+    delegate: TaskRow {
+      pane: root.pane
+      showProject: root.showProject
     }
   }
 }

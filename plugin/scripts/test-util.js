@@ -76,3 +76,66 @@ function testRecentCompleted() {
 
 run()
 testRecentCompleted()
+
+// --- typed and displayed dates
+assert.strictEqual(Util.normalizeDateFormat("M/d/yy"), "M/d/yyyy")
+assert.strictEqual(Util.normalizeDateFormat("dd/MM/yyyy"), "dd/MM/yyyy")
+assert.strictEqual(Util.normalizeDateFormat("yyyy. M. d."), "yyyy. M. d.")
+assert.strictEqual(Util.normalizeDateFormat("d MMM yyyy"), null)
+assert.strictEqual(Util.normalizeDateFormat("dd/MM"), null)
+assert.strictEqual(Util.normalizeDateFormat("dd/mm/yyyy"), null)
+assert.strictEqual(Util.normalizeDateFormat(""), null)
+assert.strictEqual(Util.normalizeDateFormat(undefined), null)
+
+assert.strictEqual(Util.formatDate("2027-01-05", "dd/MM/yyyy"), "05/01/2027")
+assert.strictEqual(Util.formatDate("2027-01-05", "M/d/yyyy"), "1/5/2027")
+assert.strictEqual(Util.formatDate(null, "dd/MM/yyyy"), "")
+assert.strictEqual(Util.formatDate("nonsense", "dd/MM/yyyy"), "nonsense")
+
+function typed(text, fmt) { var r = Util.parseTypedDate(text, fmt); return r.ok ? r.iso : false }
+assert.strictEqual(typed("05/01/2027", "dd/MM/yyyy"), "2027-01-05")
+assert.strictEqual(typed("5/1/27", "dd/MM/yyyy"), "2027-01-05")
+assert.strictEqual(typed("5.1.2027", "dd/MM/yyyy"), "2027-01-05")
+assert.strictEqual(typed("5/1/2027", "M/d/yyyy"), "2027-05-01")
+assert.strictEqual(typed("2027-01-05", "yyyy-MM-dd"), "2027-01-05")
+assert.strictEqual(typed("  ", "dd/MM/yyyy"), null)
+assert.strictEqual(typed("29/02/2028", "dd/MM/yyyy"), "2028-02-29")
+;["31/02/2027", "13/25/2027", "0/1/2027", "5/1", "5/1/202", "tomorrow", "5/1/2027x", "2027-01-05"].forEach(function(t) {
+  assert.strictEqual(typed(t, "dd/MM/yyyy"), false, t)
+})
+
+// --- month keys
+assert.strictEqual(Util.monthKey(new Date(2027, 0, 1)), "2027-01")
+assert.strictEqual(Util.previousMonthKey("2027-01"), "2026-12")
+assert.strictEqual(Util.previousMonthKey("2027-11"), "2027-10")
+
+// --- projects
+var pt = [
+  { id: "a", text: "a", project: "Todo plugin", dueDate: null },
+  { id: "b", text: "b", project: "Gobby Llamas", dueDate: "2027-01-09" },
+  { id: "c", text: "c", dueDate: "2027-01-01" },
+  { id: "d", text: "d", project: "todo plugin", dueDate: "2027-01-02" },
+  { id: "e", text: "e", project: "Gobby Llamas", dueDate: "2027-01-01" }
+]
+var names = Util.projectNames(pt)
+assert.deepStrictEqual(names, ["Gobby Llamas", "Todo plugin"])
+assert.strictEqual(Util.cleanProject("  todo PLUGIN ", names), "Todo plugin")
+assert.strictEqual(Util.cleanProject(" New one ", names), "New one")
+assert.strictEqual(Util.cleanProject("   ", names), null)
+assert.strictEqual(Util.cleanProject(null, names), null)
+assert.deepStrictEqual(Util.matchProjects(names, ""), names)
+assert.deepStrictEqual(Util.matchProjects(names, "LLAM"), ["Gobby Llamas"])
+assert.deepStrictEqual(Util.matchProjects(names, "Todo plugin"), [])
+
+var groups = Util.groupByProject(pt).map(function(g) {
+  return [g.title, g.tasks.map(function(t) { return t.id }).join("")]
+})
+assert.deepStrictEqual(groups, [["Gobby Llamas", "eb"], ["Todo plugin", "da"], ["No project", "c"]])
+assert.deepStrictEqual(Util.groupByProject([]), [])
+
+// --- calendar counts
+var byDate = Util.tasksByDate(pt)
+assert.strictEqual(byDate["2027-01-01"].length, 2)
+assert.deepStrictEqual(Object.keys(byDate).sort(), ["2027-01-01", "2027-01-02", "2027-01-09"])
+
+console.log("test-util: dates, projects and counts passed")

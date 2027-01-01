@@ -16,11 +16,28 @@ QtObject {
 
   readonly property int recentCompletedWindowDays: 7
 
+  readonly property var openTasks: todayTasks.concat(thisWeekTasks, thisMonthTasks, somedayTasks)
+  readonly property var projects: Util.projectNames(openTasks.concat(recentCompletedTasks))
+
+  // True once everything on disk has been read, so a sync can safely start.
+  readonly property bool ready: loaded && _archivesPending === 0
+
   property int _pendingBucketLoads: 4
-  property string _loadedArchiveMonthKey: ""
+  property var _parseFailedBuckets: ({})
+
+  // Two months of archive are kept so "recently completed" still covers a full
+  // week just after the 1st.
+  property string _archiveMonthKey: ""
   property var _archiveCache: []
-  property bool _archiveLoaded: false
-  property var _parseFailedBuckets: ({ today: false, thisweek: false, thismonth: false, someday: false })
+  property var _previousArchiveCache: []
+  property int _archivesPending: 2
+
+  // Edits made while git is rewriting dataDir, or while files are being read,
+  // wait here and are applied to the fresh lists afterwards. Applying them to
+  // the old lists would write those over whatever just arrived.
+  property bool _held: false
+  property int _reloadPending: 0
+  property var _queue: []
 
   signal tasksChanged()
 
@@ -30,34 +47,21 @@ QtObject {
   readonly property string somedayPath: dataDir + "/someday.json"
   readonly property string archiveDir: dataDir + "/archive"
 
-  // bucketName is optional; when given, a JSON.parse failure is recorded in
-  // _parseFailedBuckets so the very next startup rollover can avoid writing
-  // an empty array over a file that was merely mid-sync-write or hand-edited
-  // invalid (see Fix 3 in the final-fix-report). Callers that don't care
-  // about that (e.g. archive parsing) simply omit the second argument.
-  function parseList(raw, bucketName) {
+  // Returns null when the text isn't valid JSON, so callers can tell a broken
+  // file (mid-write, or hand-edited) from an empty one.
+  function parseList(raw) {
     if (!raw || raw.trim() === "") return []
     try {
       var parsed = JSON.parse(raw)
       return Array.isArray(parsed) ? parsed : []
     } catch (e) {
-      console.warn("sebastiangrant.dashboard: failed to parse todo file, treating as empty:", e)
-      if (bucketName) root._parseFailedBuckets[bucketName] = true
-      return []
+      console.warn("sebastiangrant.dashboard: failed to parse todo file:", e)
+      return null
     }
   }
 
   function newTaskId() {
     return "t_" + Date.now() + "_" + Math.floor(Math.random() * 10000)
-  }
-
-  function allOpenTasks() {
-    return root.todayTasks.concat(root.thisWeekTasks, root.thisMonthTasks, root.somedayTasks)
-  }
-
-  function currentArchiveMonthKey() {
-    var d = new Date()
-    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0")
   }
 
   function archivePathForKey(key) {
@@ -66,134 +70,204 @@ QtObject {
 
   // ---------------------------------------------------------- public API
 
-  function addTask(text, dueDate, notes) {
-    if (!root.loaded) return
-    var task = {
-      id: newTaskId(),
-      text: String(text || "").trim(),
-      dueDate: dueDate || null,
-      notes: notes || "",
-      createdAt: new Date().toISOString(),
-      completedAt: null
-    }
-    if (!task.text) return
-    rolloverAndWrite(allOpenTasks().concat([task]))
+  function addTask(text, dueDate, project) {
+    var clean = String(text || "").trim()
+    if (!clean) return
+    _edit(function() {
+      rolloverAndWrite(root.openTasks.concat([{
+        id: newTaskId(),
+        text: clean,
+        dueDate: dueDate || null,
+        project: Util.cleanProject(project, root.projects),
+        notes: "",
+        createdAt: new Date().toISOString(),
+        completedAt: null
+      }]))
+    })
   }
 
-  function editDueDate(taskId, dueDate) {
-    if (!root.loaded) return
-    var all = allOpenTasks()
-    for (var i = 0; i < all.length; i++) {
-      if (all[i].id === taskId) { all[i].dueDate = dueDate || null; break }
-    }
-    rolloverAndWrite(all)
+  // values: {text, dueDate, project}
+  function updateTask(taskId, values) {
+    var clean = String(values.text || "").trim()
+    if (!clean) return
+    _edit(function() {
+      // The task's own old project is excluded, so a project's capitalisation
+      // can be corrected when this is its only task.
+      var others = root.openTasks.filter(function(t) { return t.id !== taskId })
+      var names = Util.projectNames(others.concat(root.recentCompletedTasks))
+      rolloverAndWrite(root.openTasks.map(function(t) {
+        if (t.id !== taskId) return t
+        return Object.assign({}, t, {
+          text: clean,
+          dueDate: values.dueDate || null,
+          project: Util.cleanProject(values.project, names)
+        })
+      }))
+    })
   }
 
   function removeTask(taskId) {
-    if (!root.loaded) return
-    rolloverAndWrite(allOpenTasks().filter(function(t) { return t.id !== taskId }))
+    _edit(function() {
+      rolloverAndWrite(root.openTasks.filter(function(t) { return t.id !== taskId }))
+    })
   }
 
   function completeTask(taskId) {
-    // Also requires the archive to have actually finished its own async
-    // load (see Fix 6 in the final-fix-report): ensureArchiveLoadedForToday()
-    // kicks off a fresh archive read any time the month key changes
-    // (including at startup), and appendToArchive() below would otherwise
-    // be able to write the just-initialized (empty) _archiveCache over that
-    // month's real, not-yet-loaded archive content in the narrow window
-    // before the read completes.
-    if (!root.loaded || !root._archiveLoaded) return
-    var all = allOpenTasks()
-    var remaining = []
-    var completed = null
-    for (var i = 0; i < all.length; i++) {
-      if (all[i].id === taskId) completed = all[i]
-      else remaining.push(all[i])
-    }
-    if (!completed) return
-    completed.completedAt = new Date().toISOString()
-    appendToArchive(completed)
-    rolloverAndWrite(remaining)
+    _edit(function() {
+      var task = root.openTasks.find(function(t) { return t.id === taskId })
+      if (!task) return
+      var done = Object.assign({}, task, { completedAt: new Date().toISOString() })
+      root._archiveCache = root._archiveCache.concat([done])
+      _write(archiveFile, root._archiveCache)
+      rolloverAndWrite(root.openTasks.filter(function(t) { return t.id !== taskId }))
+    })
   }
 
-  // Reverses completeTask(): only ever offered for tasks in
-  // recentCompletedTasks, which is itself derived from _archiveCache, so the
-  // task is guaranteed to be in the currently-loaded archive month.
+  // Reverses completeTask(). The task may be in either loaded month.
   function uncompleteTask(taskId) {
-    if (!root.loaded || !root._archiveLoaded) return
-    var idx = -1
-    for (var i = 0; i < root._archiveCache.length; i++) {
-      if (root._archiveCache[i].id === taskId) { idx = i; break }
-    }
-    if (idx === -1) return
-    var task = root._archiveCache[idx]
-    root._archiveCache = root._archiveCache.slice(0, idx).concat(root._archiveCache.slice(idx + 1))
-    archiveFile.setText(JSON.stringify(root._archiveCache, null, 2) + "\n")
-    task.completedAt = null
-    rolloverAndWrite(allOpenTasks().concat([task]))
+    _edit(function() {
+      var matches = function(t) { return t.id === taskId }
+      var others = function(t) { return t.id !== taskId }
+      var task = root._archiveCache.find(matches)
+      if (task) {
+        root._archiveCache = root._archiveCache.filter(others)
+        _write(archiveFile, root._archiveCache)
+      } else {
+        task = root._previousArchiveCache.find(matches)
+        if (!task) return
+        root._previousArchiveCache = root._previousArchiveCache.filter(others)
+        _write(previousArchiveFile, root._previousArchiveCache)
+      }
+      rolloverAndWrite(root.openTasks.concat([Object.assign({}, task, { completedAt: null })]))
+    })
   }
 
-  // skipBuckets (optional) maps bucket keys ("today"/"thisweek"/"thismonth"/
-  // "someday") to true for buckets whose on-disk file must NOT be rewritten
-  // on this call. Only ever passed by _maybeFinishLoading(), for the very
-  // first rollover after startup, to protect a bucket file that failed to
-  // parse (see Fix 3) from being silently overwritten with an empty array
-  // before the user has done anything. Every other caller (addTask,
-  // completeTask, the midnight Timer in Main.qml, etc.) calls rollover()
-  // with no argument, which writes all four files normally — once the user
-  // has taken any real action, or once they've manually fixed the file and
-  // restarted, writes proceed as usual.
-  function rollover(skipBuckets) {
-    if (!root.loaded) return
-    rolloverAndWrite(allOpenTasks(), skipBuckets)
+  // Called after midnight: re-sorts tasks into buckets and, on the 1st, moves
+  // on to the new month's archive.
+  function dayChanged() {
+    _edit(function() { rolloverAndWrite(root.openTasks) })
+  }
+
+  // Starts holding edits and finishes outstanding writes, so files on disk
+  // match memory and stay put until reloadAndRelease(). Returns false (and
+  // holds nothing) if the store isn't ready.
+  function holdEdits() {
+    if (!root.ready || root._held) return false
+    root._held = true
+    _allFiles().forEach(function(f) { f.waitForJob() })
+    return true
+  }
+
+  // Re-reads every file, then applies the edits made in the meantime.
+  function reloadAndRelease() {
+    if (!root._held || root._reloadPending > 0) return
+    var files = _allFiles()
+    root._parseFailedBuckets = {}
+    root._reloadPending = files.length
+    files.forEach(function(f) { f.reload() })
   }
 
   // --------------------------------------------------------------- internals
 
+  function _allFiles() {
+    return [todayFile, weekFile, monthFile, somedayFile, archiveFile, previousArchiveFile]
+  }
+
+  function _edit(fn) {
+    if (!root.loaded) return
+    root._queue.push(fn)
+    _drain()
+  }
+
+  function _drain() {
+    while (root._queue.length > 0 && root.ready && !root._held) {
+      // May start a read if the month has changed; that read drains the rest.
+      _loadArchivesForToday()
+      if (!root.ready) return
+      root._queue.shift()()
+    }
+  }
+
+  // Skips files whose content wouldn't change, so an edit in one bucket
+  // doesn't rewrite the other three.
+  function _write(file, list) {
+    var text = JSON.stringify(list, null, 2) + "\n"
+    if (file.text() !== text) file.setText(text)
+  }
+
+  // skipBuckets maps bucket names to true for files that must not be
+  // rewritten: ones that just failed to parse, which would otherwise be
+  // replaced before the user has had a chance to fix them.
   function rolloverAndWrite(tasks, skipBuckets) {
     var buckets = { today: [], thisweek: [], thismonth: [], someday: [] }
     var now = new Date()
     for (var i = 0; i < tasks.length; i++) {
-      var bucket = Util.bucketFor(tasks[i].dueDate, now)
-      buckets[bucket].push(tasks[i])
+      buckets[Util.bucketFor(tasks[i].dueDate, now)].push(tasks[i])
     }
     root.todayTasks = buckets.today
     root.thisWeekTasks = buckets.thisweek
     root.thisMonthTasks = buckets.thismonth
     root.somedayTasks = buckets.someday
     var skip = skipBuckets || {}
-    if (!skip.today) todayFile.setText(JSON.stringify(buckets.today, null, 2) + "\n")
-    if (!skip.thisweek) weekFile.setText(JSON.stringify(buckets.thisweek, null, 2) + "\n")
-    if (!skip.thismonth) monthFile.setText(JSON.stringify(buckets.thismonth, null, 2) + "\n")
-    if (!skip.someday) somedayFile.setText(JSON.stringify(buckets.someday, null, 2) + "\n")
+    if (!skip.today) _write(todayFile, buckets.today)
+    if (!skip.thisweek) _write(weekFile, buckets.thisweek)
+    if (!skip.thismonth) _write(monthFile, buckets.thismonth)
+    if (!skip.someday) _write(somedayFile, buckets.someday)
     root._recomputeRecentCompleted()
     root.tasksChanged()
   }
 
   function _recomputeRecentCompleted() {
-    root.recentCompletedTasks = Util.recentCompleted(root._archiveCache, new Date(), root.recentCompletedWindowDays)
+    root.recentCompletedTasks = Util.recentCompleted(
+      root._previousArchiveCache.concat(root._archiveCache), new Date(), root.recentCompletedWindowDays)
   }
 
-  function ensureArchiveLoadedForToday() {
-    var key = currentArchiveMonthKey()
-    if (key === root._loadedArchiveMonthKey) return
-    root._loadedArchiveMonthKey = key
-    root._archiveLoaded = false
+  function _loadArchivesForToday() {
+    var key = Util.monthKey(new Date())
+    if (key === root._archiveMonthKey) return
+    archiveFile.waitForJob()
+    previousArchiveFile.waitForJob()
+    root._archiveMonthKey = key
+    root._archivesPending = 2
+    // Setting the path starts the read; an explicit reload() would read twice.
     archiveFile.path = archivePathForKey(key)
-    archiveFile.reload()
+    previousArchiveFile.path = archivePathForKey(Util.previousMonthKey(key))
   }
 
-  function appendToArchive(task) {
-    // ensureArchiveLoadedForToday() runs at startup and on every midnight
-    // tick (see Main.qml's daily timer), so by the time a completion
-    // happens the cache is already for the current month in all
-    // realistic cases. A completion landing in the exact instant of a
-    // month rollover is an accepted, disclosed edge case (spec: no
-    // locking/merge handling for v1). The narrower startup race (a
-    // completion landing before the *initial* archive load finishes) is
-    // now closed by the `_archiveLoaded` guard in completeTask() (Fix 6).
-    root._archiveCache = root._archiveCache.concat([task])
-    archiveFile.setText(JSON.stringify(root._archiveCache, null, 2) + "\n")
+  // Every FileView reports here exactly once per read. `list` is null when the
+  // file couldn't be read or parsed.
+  function _fileRead(name, list, missing) {
+    var reloading = root._reloadPending > 0
+    var value = list !== null ? list : (missing ? [] : null)
+    if (value === null) {
+      if (name !== "archive" && name !== "previousArchive") root._parseFailedBuckets[name] = true
+      // On a reload the copy in memory is better than nothing.
+      if (!reloading) value = []
+    }
+    if (value !== null) {
+      if (name === "today") root.todayTasks = value
+      else if (name === "thisweek") root.thisWeekTasks = value
+      else if (name === "thismonth") root.thisMonthTasks = value
+      else if (name === "someday") root.somedayTasks = value
+      else if (name === "archive") root._archiveCache = value
+      else root._previousArchiveCache = value
+    }
+
+    if (reloading) {
+      root._reloadPending -= 1
+      if (root._reloadPending > 0) return
+      rolloverAndWrite(root.openTasks, root._parseFailedBuckets)
+      root._held = false
+      _drain()
+    } else if (name === "archive" || name === "previousArchive") {
+      root._archivesPending -= 1
+      if (root._archivesPending > 0) return
+      _recomputeRecentCompleted()
+      _drain()
+    } else {
+      root._pendingBucketLoads -= 1
+      _maybeFinishLoading()
+    }
   }
 
   // Two independent gates must both clear before the store is allowed to
@@ -221,13 +295,8 @@ QtObject {
     if (root._pendingBucketLoads > 0) return
     if (!root._dirsReady) return
     root.loaded = true
-    rollover(root._parseFailedBuckets)
-    ensureArchiveLoadedForToday()
-  }
-
-  function _bucketLoadArrived() {
-    root._pendingBucketLoads -= 1
-    root._maybeFinishLoading()
+    rolloverAndWrite(root.openTasks, root._parseFailedBuckets)
+    _loadArchivesForToday()
   }
 
   property var _ensureDirsProc: Process {
@@ -254,7 +323,7 @@ QtObject {
     root._pendingBucketLoads = 4
     root._dirsReady = false
     root.loaded = false
-    root._parseFailedBuckets = { today: false, thisweek: false, thismonth: false, someday: false }
+    root._parseFailedBuckets = {}
     // Deferred: dataDir is set from an async callback (Main.qml's config
     // FileView.onLoaded), and reading the derived root.archiveDir binding
     // synchronously within that same tick can observe a stale
@@ -272,60 +341,65 @@ QtObject {
 
   property FileView todayFile: FileView {
     id: todayFile
-    watchChanges: true
     atomicWrites: true
     printErrors: false
     path: root.dataDir ? root.todayPath : ""
-    onLoaded: { root.todayTasks = root.parseList(text(), "today"); root._bucketLoadArrived() }
-    onLoadFailed: { root.todayTasks = []; root._bucketLoadArrived() }
-    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save today.json: "
+    onLoaded: root._fileRead("today", root.parseList(text()), false)
+    onLoadFailed: (error) => root._fileRead("today", null, error === FileViewError.FileNotFound)
+    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save today: "
       + FileViewError.toString(error))
   }
 
   property FileView weekFile: FileView {
     id: weekFile
-    watchChanges: true
     atomicWrites: true
     printErrors: false
     path: root.dataDir ? root.weekPath : ""
-    onLoaded: { root.thisWeekTasks = root.parseList(text(), "thisweek"); root._bucketLoadArrived() }
-    onLoadFailed: { root.thisWeekTasks = []; root._bucketLoadArrived() }
-    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save thisweek.json: "
+    onLoaded: root._fileRead("thisweek", root.parseList(text()), false)
+    onLoadFailed: (error) => root._fileRead("thisweek", null, error === FileViewError.FileNotFound)
+    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save thisweek: "
       + FileViewError.toString(error))
   }
 
   property FileView monthFile: FileView {
     id: monthFile
-    watchChanges: true
     atomicWrites: true
     printErrors: false
     path: root.dataDir ? root.monthPath : ""
-    onLoaded: { root.thisMonthTasks = root.parseList(text(), "thismonth"); root._bucketLoadArrived() }
-    onLoadFailed: { root.thisMonthTasks = []; root._bucketLoadArrived() }
-    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save thismonth.json: "
+    onLoaded: root._fileRead("thismonth", root.parseList(text()), false)
+    onLoadFailed: (error) => root._fileRead("thismonth", null, error === FileViewError.FileNotFound)
+    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save thismonth: "
       + FileViewError.toString(error))
   }
 
   property FileView somedayFile: FileView {
     id: somedayFile
-    watchChanges: true
     atomicWrites: true
     printErrors: false
     path: root.dataDir ? root.somedayPath : ""
-    onLoaded: { root.somedayTasks = root.parseList(text(), "someday"); root._bucketLoadArrived() }
-    onLoadFailed: { root.somedayTasks = []; root._bucketLoadArrived() }
-    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save someday.json: "
+    onLoaded: root._fileRead("someday", root.parseList(text()), false)
+    onLoadFailed: (error) => root._fileRead("someday", null, error === FileViewError.FileNotFound)
+    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save someday: "
       + FileViewError.toString(error))
   }
 
   property FileView archiveFile: FileView {
     id: archiveFile
-    watchChanges: false
     atomicWrites: true
     printErrors: false
-    onLoaded: { root._archiveCache = root.parseList(text()); root._archiveLoaded = true; root._recomputeRecentCompleted() }
-    onLoadFailed: { root._archiveCache = []; root._archiveLoaded = true; root._recomputeRecentCompleted() }
-    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save archive file: "
+    onLoaded: root._fileRead("archive", root.parseList(text()), false)
+    onLoadFailed: (error) => root._fileRead("archive", null, error === FileViewError.FileNotFound)
+    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save archive: "
+      + FileViewError.toString(error))
+  }
+
+  property FileView previousArchiveFile: FileView {
+    id: previousArchiveFile
+    atomicWrites: true
+    printErrors: false
+    onLoaded: root._fileRead("previousArchive", root.parseList(text()), false)
+    onLoadFailed: (error) => root._fileRead("previousArchive", null, error === FileViewError.FileNotFound)
+    onSaveFailed: (error) => console.warn("sebastiangrant.dashboard: failed to save previousArchive: "
       + FileViewError.toString(error))
   }
 }

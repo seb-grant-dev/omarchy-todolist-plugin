@@ -17,10 +17,12 @@ Edit `plugin/config.json`:
 - `width`: panel width in pixels (the panel always spans the full height of
   the target monitor; only the width is configurable).
 - `dataDir`: where todo JSON files live — point this at a Git/iCloud/Drive
-  synced folder to share your list across machines yourself; the plugin
-  does no syncing on its own.
+  synced folder to share your list across machines, or use `gitSync` below.
 - `icsFiles`: array of local `.ics` file paths to show as calendar events
   (non-recurring events only — no RRULE expansion).
+- `dateFormat`: how dates are typed and shown, e.g. `"dd/MM/yyyy"`. Use `d`,
+  `M` (capital) and `y` only. Leave it empty to follow the system's short date
+  format (`LC_TIME`).
 - `gitSync`: `true` to periodically commit and push `dataDir` if it's
   already a git repo (see "Git sync" below). Default `false`.
 - `gitSyncIntervalMinutes`: how often to run the sync, in minutes. Default
@@ -54,6 +56,16 @@ hl.unbind("SUPER + T")
 o.bind("SUPER + T","Cycle dashboard docked/floating/hidden","omarchy-shell sebastiangrant.dashboard toggleMode")
 ```
 
+## Tasks and projects
+
+- Click a task's text to edit it. Enter saves, Esc cancels.
+- A project is just a name saved on the task. Type a new one to create it, or
+  pick a suggestion. Projects no task uses any more drop off the list.
+- Use "Group by" to sort the list by due date or by project. The choice is kept
+  in `~/.local/state/sebastiangrant.dashboard/`, so it isn't synced.
+- Calendar counts use each task's own due date, so overdue tasks count on the
+  day they were due, not today.
+
 ## Data layout
 
     <dataDir>/today.json       # due today or overdue
@@ -69,11 +81,15 @@ plugin periodically commit and push `dataDir` on its own. Every interval,
 it:
 
 1. Does nothing if `dataDir` isn't a git repo.
-2. Stages and commits any local changes (`Auto-sync: <timestamp>`).
-3. Commits locally only (never pushes) if there's no `origin` remote.
-4. Otherwise runs `git pull --rebase` to bring in changes from other
-   machines, then `git push`. A rebase conflict aborts the rebase and
-   retries next cycle — there's no automatic conflict resolution.
+2. Fetches from `origin`, if there is one.
+3. Commits any local changes (`Auto-sync: <timestamp>`), rebases them onto what
+   was fetched, and reloads the lists. Edits you make during this brief step are
+   applied once it's done.
+4. Pushes. With no `origin` it only commits locally, and if the fetch failed
+   (say, offline) it leaves pushing to the next cycle.
+
+A rebase conflict aborts the rebase and retries next cycle. There's no automatic
+conflict resolution, so a real conflict needs fixing by hand in `dataDir`.
 
 The plugin never runs `git init`, `git remote add`, or sets up
 credentials — create the repo, add its remote, and make sure
@@ -93,12 +109,14 @@ plain terminal before enabling this.
 
 ## Tests
 
-Two standalone Node test harnesses (no Quickshell/QML runtime needed):
+All of these use throwaway data:
 
-    node plugin/scripts/test-util.js          # due-date bucketing logic
+    node plugin/scripts/test-util.js          # dates, buckets, projects, counts
     node plugin/scripts/test-ics-parser.js    # minimal .ics VEVENT parser
+    bash plugin/scripts/test-git-sync.sh      # git steps (needs git)
+    bash plugin/scripts/test-store.sh         # storage and sync (needs Quickshell)
 
-## Known v1 limitations
+## Known limitations
 
 - Git sync (`gitSync`) is opt-in and only commits/pushes an already-set-up
   repo — it never creates the repo, adds a remote, or handles auth. For
@@ -108,23 +126,10 @@ Two standalone Node test harnesses (no Quickshell/QML runtime needed):
 - No recurring-event expansion — only non-recurring events show.
 - No file locking — last write wins if you edit files externally while
   the shell is also writing.
-- No way to edit a task's due date once set — only delete and re-add it.
-  `TodoStore.qml`'s `editDueDate` function exists and works, but v1 has no
-  UI control that calls it.
-- **Nothing hot-reloads on the real deployed shell, and this can silently
-  discard external changes.** `omarchy-launch-shell` sets
-  `QS_DISABLE_FILE_WATCHER=1`, which disables Quickshell's file watcher
-  shell-wide — not just for `config.json`. This equally affects the four
-  bucket JSON files and any configured `.ics` file: if you sync in a
-  change from another machine (via your `dataDir` sync mechanism) while
-  the shell is already running, the plugin won't notice until
-  `omarchy restart shell`. More importantly, the plugin still holds its
-  last-loaded copy of the bucket files in memory — so the *next* local
-  edit you make (checking off a task, adding one, anything that triggers
-  a write) will overwrite the on-disk file with that stale in-memory
-  copy, **silently discarding whatever arrived externally**, with no
-  warning. If you edit `dataDir` files or `.ics` files from elsewhere
-  while the shell is running, run `omarchy restart shell` afterward
-  before touching the plugin again. The same applies to `config.json`:
-  after editing it, run `omarchy restart shell` for the change to take
-  effect.
+- Renaming a project means editing each of its tasks.
+- **Changes made outside the plugin aren't noticed while the shell is
+  running**, except those the plugin's own git sync pulls in. That includes
+  hand edits, other sync tools (iCloud, Drive), running `git pull` yourself,
+  `.ics` files and `config.json`. The next edit to the same list in the panel
+  **overwrites an outside change** to it. Run `omarchy restart shell` after
+  changing files from elsewhere, before using the panel again.
