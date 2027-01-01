@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import qs.Commons
 import "Util.js" as DateUtil
 
@@ -7,42 +6,53 @@ Item {
   id: root
 
   property var store: null
+  property var viewState: null
+  property string dateFormat: "yyyy-MM-dd"
+
+  // The task being edited, if any. Held here rather than in its row because
+  // rows are rebuilt whenever the lists change (a sync, midnight, switching
+  // grouping) and typing would be lost with them.
+  property string editingId: ""
+  property var draft: null
+
+  readonly property bool byProject: viewState.groupBy === "project"
+  readonly property var sections: byProject
+    ? DateUtil.groupByProject(store.openTasks)
+    : [
+      { title: "Today", tasks: store.todayTasks },
+      { title: "This Week", tasks: store.thisWeekTasks },
+      { title: "This Month", tasks: store.thisMonthTasks },
+      { title: "Someday", tasks: store.somedayTasks }
+    ]
 
   implicitHeight: column.implicitHeight
 
-  // The system locale's own short-date pattern (day/month order and
-  // separators as the OS reports them), but with the year forced to 4
-  // digits — Locale.ShortFormat defaults to a 2-digit year, which is
-  // ambiguous for a task due date.
-  function localeDatePattern() {
-    var fmt = Qt.locale().dateFormat(Locale.ShortFormat)
-    return fmt.replace(/y{1,4}/, "yyyy")
+  function startEditing(task) {
+    root.draft = {
+      text: task.text,
+      project: task.project || "",
+      due: DateUtil.formatDate(task.dueDate, root.dateFormat),
+      field: "text"
+    }
+    root.editingId = task.id
   }
 
-  // Returns {ok: true, iso: "YYYY-MM-DD"|null} for empty/valid input,
-  // or {ok: false} if non-empty text doesn't parse as a valid date in
-  // the locale pattern above. Storage format (ISO) is unchanged by this.
-  function parseDueDate(text) {
-    var trimmed = String(text || "").trim()
-    if (!trimmed) return { ok: true, iso: null }
-    var parsed = Date.fromLocaleDateString(Qt.locale(), trimmed, root.localeDatePattern())
-    if (isNaN(parsed.getTime())) return { ok: false, iso: null }
-    return { ok: true, iso: DateUtil.toISODate(parsed) }
+  function stopEditing() {
+    root.editingId = ""
   }
 
-  function doAdd() {
-    // Guard on store.loaded too (not just root.store being non-null):
-    // TodoStore.addTask() itself no-ops before startup finishes, and
-    // clearing the fields unconditionally in that window would silently
-    // discard whatever the user typed with zero feedback.
-    if (!root.store || !root.store.loaded) return
+  function saveEdit(values) {
+    var id = root.editingId
+    root.stopEditing()
+    root.store.updateTask(id, values)
+  }
 
-    var due = root.parseDueDate(dueField.text)
-    if (!due.ok) return // invalid date typed — leave both fields as-is so the user can fix it
-
-    root.store.addTask(addField.text, due.iso, "")
-    addField.text = ""
-    dueField.text = ""
+  Connections {
+    target: root.store
+    function onTasksChanged() {
+      var id = root.editingId
+      if (id && !root.store.openTasks.some(function(t) { return t.id === id })) root.stopEditing()
+    }
   }
 
   Column {
@@ -50,69 +60,58 @@ Item {
     width: parent.width
     spacing: Style.space(12)
 
-    Row {
-      width: parent.width
-      spacing: Style.space(6)
-
-      TextField {
-        id: addField
-        width: parent.width - dueField.width - addButton.width - Style.space(12)
-        placeholderText: "Add a task…"
-        color: Color.foreground
-        font.pixelSize: Style.font.bodySmall
-        leftPadding: Style.space(8)
-        rightPadding: Style.space(8)
-        topPadding: Style.space(6)
-        bottomPadding: Style.space(6)
-        background: Rectangle {
-          // A subtle lift over the panel's own background (same 0.08
-          // foreground-tint the shell itself uses for menu.selectedBackground)
-          // rather than Color.background, which would be invisible against
-          // the panel behind it.
-          color: Qt.rgba(Color.foreground.r, Color.foreground.g, Color.foreground.b, 0.08)
-          radius: Math.max(Style.cornerRadius, Style.space(6))
-          border.color: Color.muted
-          border.width: 1
-        }
-        onAccepted: root.doAdd()
-      }
-
-      TextField {
-        id: dueField
-        width: Style.space(96)
-        placeholderText: root.localeDatePattern().toUpperCase()
-        color: Color.foreground
-        font.pixelSize: Style.font.bodySmall
-        leftPadding: Style.space(8)
-        rightPadding: Style.space(8)
-        topPadding: Style.space(6)
-        bottomPadding: Style.space(6)
-        background: Rectangle {
-          color: Qt.rgba(Color.foreground.r, Color.foreground.g, Color.foreground.b, 0.08)
-          radius: Math.max(Style.cornerRadius, Style.space(6))
-          border.color: Color.muted
-          border.width: 1
-        }
-        onAccepted: root.doAdd()
-      }
-
-      Rectangle {
-        id: addButton
-        width: Style.space(28)
-        height: Style.space(28)
-        radius: Style.cornerRadius
-        color: Color.accent
-
-        Text { anchors.centerIn: parent; text: "+"; color: Color.background }
-        MouseArea { anchors.fill: parent; onClicked: root.doAdd() }
+    TaskForm {
+      id: addForm
+      projects: root.store.projects
+      dateFormat: root.dateFormat
+      onSubmitted: (values) => {
+        // Before startup finishes the store ignores edits; keep what was typed.
+        if (!root.store.loaded) return
+        root.store.addTask(values.text, values.dueDate, values.project)
+        addForm.clear()
       }
     }
 
-    TodoSection { title: "Today"; tasks: root.store ? root.store.todayTasks : []; store: root.store }
-    TodoSection { title: "This Week"; tasks: root.store ? root.store.thisWeekTasks : []; store: root.store }
-    TodoSection { title: "This Month"; tasks: root.store ? root.store.thisMonthTasks : []; store: root.store }
-    TodoSection { title: "Someday"; tasks: root.store ? root.store.somedayTasks : []; store: root.store }
+    Row {
+      spacing: Style.space(10)
 
-    CompletedSection { tasks: root.store ? root.store.recentCompletedTasks : []; store: root.store }
+      Text {
+        text: "Group by:"
+        color: Qt.alpha(Color.foreground, 0.6)
+        font.pixelSize: Style.font.caption
+      }
+
+      Repeater {
+        model: [{ key: "due", label: "Due date" }, { key: "project", label: "Project" }]
+        delegate: Text {
+          required property var modelData
+          readonly property bool current: root.viewState.groupBy === modelData.key
+          text: modelData.label
+          color: current ? Color.accent : Qt.alpha(Color.foreground, 0.6)
+          font.pixelSize: Style.font.caption
+          font.bold: current
+          font.underline: current
+          MouseArea {
+            anchors.fill: parent
+            anchors.margins: -Style.space(4)
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.viewState.setGroupBy(modelData.key)
+          }
+        }
+      }
+    }
+
+    Repeater {
+      model: root.sections
+      delegate: TodoSection {
+        required property var modelData
+        title: modelData.title
+        tasks: modelData.tasks
+        pane: root
+        showProject: !root.byProject
+      }
+    }
+
+    CompletedSection { tasks: root.store.recentCompletedTasks; store: root.store }
   }
 }

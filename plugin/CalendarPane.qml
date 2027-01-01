@@ -15,6 +15,8 @@ Item {
   id: root
 
   property var icsFiles: []
+  property var tasksByDate: ({}) // ISO date -> open tasks due that day
+  property string dateFormat: "yyyy-MM-dd"
   property var eventsByDate: ({})
   property var _eventsBySource: ({})
 
@@ -28,6 +30,9 @@ Item {
   // highlight doesn't silently point at yesterday until something else
   // happens to rebuild the grid's delegates.
   property string todayISO: DateUtil.toISODate(new Date())
+
+  readonly property var selectedEvents: eventsByDate[selectedDate] || []
+  readonly property var selectedTasks: tasksByDate[selectedDate] || []
 
   implicitHeight: column.implicitHeight
 
@@ -139,14 +144,27 @@ Item {
           property bool inMonth: modelData.getMonth() === root.viewMonth
           property bool isToday: dateStr === root.todayISO
           property bool hasEvents: !!root.eventsByDate[dateStr] && root.eventsByDate[dateStr].length > 0
+          property int taskCount: (root.tasksByDate[dateStr] || []).length
           color: dateStr === root.selectedDate ? Color.accent
             : (isToday ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.25) : "transparent")
 
-          Text {
+          Column {
             anchors.centerIn: parent
-            text: String(modelData.getDate())
-            color: inMonth ? Color.foreground : Color.muted
-            font.pixelSize: Style.font.bodySmall
+
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: String(modelData.getDate())
+              color: inMonth ? Color.foreground : Color.muted
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Text {
+              visible: taskCount > 0
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: "(" + taskCount + ")"
+              color: inMonth ? Color.foreground : Color.muted
+              font.pixelSize: Style.font.caption
+            }
           }
 
           Rectangle {
@@ -154,10 +172,10 @@ Item {
             width: Style.space(4)
             height: Style.space(4)
             radius: Style.space(2)
-            color: Color.urgent
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: Style.space(2)
+            color: dateStr === root.selectedDate ? Color.foreground : Color.urgent
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.space(4)
           }
 
           MouseArea {
@@ -171,19 +189,31 @@ Item {
     Column {
       width: parent.width
       spacing: Style.space(2)
-      visible: (root.eventsByDate[root.selectedDate] || []).length > 0
+      visible: root.selectedEvents.length + root.selectedTasks.length > 0
 
       Text {
-        text: root.selectedDate
-        color: Color.muted
+        text: DateUtil.formatDate(root.selectedDate, root.dateFormat)
+        color: Qt.alpha(Color.foreground, 0.6)
         font.pixelSize: Style.font.caption
       }
 
       Repeater {
-        model: root.eventsByDate[root.selectedDate] || []
+        model: root.selectedEvents
         delegate: Text {
           width: column.width
           text: "• " + modelData
+          color: Color.foreground
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+      }
+
+      Repeater {
+        model: root.selectedTasks
+        delegate: Text {
+          width: column.width
+          text: "○ " + modelData.text
+          textFormat: Text.PlainText
           color: Color.foreground
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.Wrap
